@@ -1,0 +1,15 @@
+[package]
+name = "kinostasis-camera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mock = []
+
+[dependencies]
+kinostasis-core = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { workspace = true }

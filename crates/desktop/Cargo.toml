@@ -1,0 +1,13 @@
+[package]
+name = "kinostasis-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kinostasis-core = { workspace = true }
+kinostasis-camera = { workspace = true, features = ["mock"] }
+kinostasis-ui = { workspace = true }
+
+gpui = { workspace = true }
+gpui_platform.workspace = true

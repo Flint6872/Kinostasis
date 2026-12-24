@@ -1,0 +1,16 @@
+[package]
+name = "kinostasis-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+kinostasis-core = { workspace = true }
+kinostasis-camera = { workspace = true }
+kinostasis-ui = { workspace = true }
+gpui = { workspace = true }
+gpui-mobile = { workspace = true }
+ndk = { workspace = true }

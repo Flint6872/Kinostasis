@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/camera",
+    "crates/ui",
+    "crates/desktop",
+    "crates/android",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+kinostasis-core = { path = "crates/core" }
+kinostasis-camera = { path = "crates/camera" }
+kinostasis-ui = { path = "crates/ui" }
+
+# Pinned GPUI across both hosts (no default features)
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = {version ="0.3.0", features = ["font-kit", "wayland", "x11"]}
+
+# Minimal serialization
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+# Android-only deps
+gpui-mobile = {git = "https://github.com/itsbalamurali/gpui-mobile" , version = "0.1", default-features = false }
+ndk = { version = "0.9", default-features = false, features = ["nativewindow"] }
+
+[profile.dev]
+opt-level = 0
+incremental = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
