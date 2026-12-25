@@ -14,16 +14,20 @@ mod app {
     use gpui_platform::application;
     use kinostasis_camera::{MockCamera, WindowsCamera, list_cameras};
     use kinostasis_core::{
-        EncodePermits, FrameEntry, FramePacket, JsonProjectStore, LatestFrameMailbox, MemoryBudget,
-        Project, ProjectStore, decode_packet_to_bgra_resized, frame_rel_path, save_frame_assets,
-        thumb_rel_path,
+        ColorAdjustments, EncodePermits, FrameEntry, FramePacket, JsonProjectStore,
+        LatestFrameMailbox, MemoryBudget, Project, ProjectStore, decode_packet_to_bgra_resized_adj,
+        frame_rel_path, save_frame_assets, thumb_rel_path,
     };
 
     const PREVIEW_MAX_W: u32 = 640;
     const FPS_OPTIONS: [u16; 3] = [8, 12, 24];
 
-    fn render_image_from_packet(pkt: &FramePacket, max_width: u32) -> Option<Arc<RenderImage>> {
-        let (w, h, bgra) = decode_packet_to_bgra_resized(pkt, max_width).ok()?;
+    fn render_image_from_packet(
+        pkt: &FramePacket,
+        max_width: u32,
+        adj: &ColorAdjustments,
+    ) -> Option<Arc<RenderImage>> {
+        let (w, h, bgra) = decode_packet_to_bgra_resized_adj(pkt, max_width, adj).ok()?;
         let buf = image::RgbaImage::from_raw(w, h, bgra)?;
         Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
     }
@@ -56,6 +60,7 @@ mod app {
         playing: bool,
         playhead: usize,
         status: SharedString,
+        color_adj: ColorAdjustments,
     }
 
     impl KinostasisDesktop {
@@ -95,10 +100,15 @@ mod app {
             if let CameraSource::Mock(mock) = &mut camera {
                 let _ = mock.push_next_frame();
             }
+            let color_adj = ColorAdjustments {
+                gain: 1.25,
+                brightness: 10.0,
+                contrast: 1.0,
+            };
             let live_packet = mailbox.take_latest().ok().flatten();
             let live_image = live_packet
                 .as_ref()
-                .and_then(|pkt| render_image_from_packet(pkt, PREVIEW_MAX_W));
+                .and_then(|pkt| render_image_from_packet(pkt, PREVIEW_MAX_W, &color_adj));
 
             // Reload existing captured frame thumbnails from disk on startup
             let mut captured_images = Vec::new();
@@ -131,6 +141,7 @@ mod app {
                 playing: false,
                 playhead: 0,
                 status: status_msg,
+                color_adj,
             };
 
             if matches!(app.camera, CameraSource::Live(_)) {
@@ -151,7 +162,8 @@ mod app {
                                 return false;
                             }
                             if let Ok(Some(pkt)) = app.mailbox.take_latest() {
-                                let next = render_image_from_packet(&pkt, PREVIEW_MAX_W);
+                                let next =
+                                    render_image_from_packet(&pkt, PREVIEW_MAX_W, &app.color_adj);
                                 app.stale_live_image = app.live_image.take();
                                 app.live_image = next;
                                 app.live_packet = Some(pkt);
@@ -174,6 +186,13 @@ mod app {
             cx.background_executor()
                 .spawn(async move { store.save(&snapshot) })
                 .detach();
+        }
+
+        fn refresh_live_preview(&mut self) {
+            if let Some(pkt) = &self.live_packet {
+                self.stale_live_image = self.live_image.take();
+                self.live_image = render_image_from_packet(pkt, PREVIEW_MAX_W, &self.color_adj);
+            }
         }
 
         fn capture_frame(&mut self, cx: &mut Context<Self>) {
@@ -225,7 +244,8 @@ mod app {
             if let CameraSource::Mock(mock) = &mut self.camera {
                 let _ = mock.push_next_frame();
                 if let Ok(Some(pkt)) = self.mailbox.take_latest() {
-                    self.live_image = render_image_from_packet(&pkt, PREVIEW_MAX_W);
+                    self.live_image =
+                        render_image_from_packet(&pkt, PREVIEW_MAX_W, &self.color_adj);
                     self.live_packet = Some(pkt);
                 }
             }
@@ -499,6 +519,45 @@ mod app {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.adjust_onion(0.1, cx)))
                                 .child("Onion +"),
+                        )
+                        .child(
+                            div()
+                                .id("gain-down")
+                                .px_2()
+                                .py_2()
+                                .bg(rgb(0x333333))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.color_adj.gain = (this.color_adj.gain - 0.15).max(0.5);
+                                    this.status =
+                                        format!("Exposure Gain: {:.2}x", this.color_adj.gain)
+                                            .into();
+                                    this.refresh_live_preview();
+                                    cx.notify();
+                                }))
+                                .child("Gain -"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("{:.1}x", self.color_adj.gain)),
+                        )
+                        .child(
+                            div()
+                                .id("gain-up")
+                                .px_2()
+                                .py_2()
+                                .bg(rgb(0x333333))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.color_adj.gain = (this.color_adj.gain + 0.15).min(3.0);
+                                    this.status =
+                                        format!("Exposure Gain: {:.2}x", this.color_adj.gain)
+                                            .into();
+                                    this.refresh_live_preview();
+                                    cx.notify();
+                                }))
+                                .child("Gain +"),
                         )
                         .child(
                             div()

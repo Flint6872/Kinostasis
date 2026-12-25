@@ -9,8 +9,9 @@ pub mod store;
 #[cfg(feature = "jpeg")]
 pub mod media;
 pub use media::{
-    DEFAULT_JPEG_QUALITY, DEFAULT_THUMB_JPEG_QUALITY, DEFAULT_THUMB_WIDTH, EncodePermitGuard,
-    EncodePermits, decode_packet_to_bgra_resized, decode_packet_to_rgb8, encode_packet_to_jpeg,
+    ColorAdjustments, DEFAULT_JPEG_QUALITY, DEFAULT_THUMB_JPEG_QUALITY, DEFAULT_THUMB_WIDTH,
+    EncodePermitGuard, EncodePermits, decode_packet_to_bgra_resized,
+    decode_packet_to_bgra_resized_adj, decode_packet_to_rgb8, encode_packet_to_jpeg,
     generate_thumbnail_jpeg, sample_packet_grid, save_frame_assets, write_bytes_atomic,
 };
 

@@ -60,52 +60,6 @@ impl Drop for EncodePermitGuard {
     }
 }
 
-/// Converts a stride-aligned RGBA8/BGRA8 packet into tightly packed RGB8 bytes.
-fn packet_to_rgb8(packet: &FramePacket) -> CoreResult<RgbImage> {
-    let w = packet.width as usize;
-    let h = packet.height as usize;
-    if w == 0 || h == 0 {
-        return Err(CoreError::NotImplemented("zero-sized frame"));
-    }
-
-    let swap_rb = match packet.format {
-        PixelFormat::Rgba8 => false,
-        PixelFormat::Bgra8 => true,
-        PixelFormat::Mjpeg => {
-            return Err(CoreError::NotImplemented(
-                "MJPEG decode-to-RGB not wired yet",
-            ));
-        }
-        PixelFormat::Nv12 | PixelFormat::Yuy2 => {
-            return Err(CoreError::NotImplemented(
-                "YUV-to-RGB conversion deferred until hardware camera wiring",
-            ));
-        }
-    };
-
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        let row_start = y * packet.stride_y;
-        let row_end = row_start + w * 4;
-        let Some(row) = packet.data.get(row_start..row_end) else {
-            return Err(CoreError::NotImplemented(
-                "frame buffer shorter than stride",
-            ));
-        };
-        for px in row.chunks_exact(4) {
-            if swap_rb {
-                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-            } else {
-                rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-            }
-        }
-    }
-
-    RgbImage::from_raw(packet.width, packet.height, rgb).ok_or(CoreError::NotImplemented(
-        "failed to build RGB image buffer",
-    ))
-}
-
 fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> CoreResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
@@ -123,23 +77,20 @@ fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> CoreResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes a camera packet to JPEG bytes (Q92-95 recommended).
-/// `Mjpeg` packets are returned without re-encoding.
 pub fn encode_packet_to_jpeg(packet: &FramePacket, quality: u8) -> CoreResult<Vec<u8>> {
     if packet.format == PixelFormat::Mjpeg {
         return Ok(packet.data.to_vec());
     }
-    let img = packet_to_rgb8(packet)?;
+    let img = decode_packet_to_rgb8(packet)?;
     encode_rgb_jpeg(&img, quality)
 }
 
-/// Generates a downscaled JPEG thumbnail preserving aspect ratio (`<= max_width`).
 pub fn generate_thumbnail_jpeg(
     packet: &FramePacket,
     max_width: u32,
     quality: u8,
 ) -> CoreResult<Vec<u8>> {
-    let img = packet_to_rgb8(packet)?;
+    let img = decode_packet_to_rgb8(packet)?;
     let target_img = if img.width() > max_width && max_width > 0 {
         let ratio = max_width as f32 / img.width() as f32;
         let new_h = ((img.height() as f32 * ratio).round() as u32).max(1);
@@ -214,18 +165,6 @@ pub fn save_frame_assets(
     write_bytes_atomic(&root_dir.join(image_rel), &frame_jpg)?;
     write_bytes_atomic(&root_dir.join(thumb_rel), &thumb_jpg)?;
     Ok(())
-}
-
-#[inline]
-fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    // BT.601 limited-range integer conversion (standard UVC NV12 / YUY2).
-    let c = (y as i32) - 16;
-    let d = (u as i32) - 128;
-    let e = (v as i32) - 128;
-    let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-    let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-    let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-    [r, g, b]
 }
 
 fn nv12_to_rgb8(packet: &FramePacket) -> CoreResult<RgbImage> {
@@ -437,16 +376,99 @@ pub fn sample_packet_grid(
 }
 
 #[inline]
-fn yuv_to_bgra(y: u8, u: u8, v: u8) -> [u8; 4] {
-    let [r, g, b] = yuv_to_rgb(y, u, v);
-    [b, g, r, 255]
+fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let y = y as i32;
+    let u = (u as i32) - 128;
+    let v = (v as i32) - 128;
+
+    // Full-range BT.601 YUV -> RGB
+    let r = (y + ((359 * v) >> 8)).clamp(0, 255) as u8;
+    let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as u8;
+    let b = (y + ((454 * u) >> 8)).clamp(0, 255) as u8;
+    [r, g, b]
 }
 
-/// Decodes `packet` directly into a tightly packed **BGRA8** buffer (the byte order
-/// expected by GPUI's `RenderImage`) scaled down to at most `max_width` pixels wide.
+#[inline]
+fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let [r, g, b] = yuv_to_rgb(y, u, v);
+    [r, g, b, 255]
+}
+
+/// Decodes `packet` directly into a tightly packed **RGBA8** buffer (expected by `image::RgbaImage`)
+/// scaled down to at most `max_width` pixels wide.
 pub fn decode_packet_to_bgra_resized(
     packet: &FramePacket,
     max_width: u32,
+) -> CoreResult<(u32, u32, Vec<u8>)> {
+    decode_packet_to_bgra_resized_adj(packet, max_width, &ColorAdjustments::default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorAdjustments {
+    /// Gain / exposure multiplier (0.5x to 3.0x, default 1.0).
+    pub gain: f32,
+    /// Brightness offset (-128 to 128, default 0.0).
+    pub brightness: f32,
+    /// Contrast multiplier (0.5 to 2.0, default 1.0).
+    pub contrast: f32,
+}
+
+impl Default for ColorAdjustments {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            brightness: 0.0,
+            contrast: 1.0,
+        }
+    }
+}
+
+#[inline]
+fn apply_adjustments(r: u8, g: u8, b: u8, adj: &ColorAdjustments) -> [u8; 3] {
+    if adj.gain == 1.0 && adj.brightness == 0.0 && adj.contrast == 1.0 {
+        return [r, g, b];
+    }
+
+    let apply_channel = |val: u8| -> u8 {
+        let mut f = val as f32;
+        // 1. Gain (Exposure boost)
+        f *= adj.gain;
+        // 2. Brightness offset
+        f += adj.brightness;
+        // 3. Contrast around mid-gray 128
+        if adj.contrast != 1.0 {
+            f = (f - 128.0) * adj.contrast + 128.0;
+        }
+        f.clamp(0.0, 255.0).round() as u8
+    };
+
+    [apply_channel(r), apply_channel(g), apply_channel(b)]
+}
+
+#[inline]
+fn yuv_to_rgb_adj(y: u8, u: u8, v: u8, adj: &ColorAdjustments) -> [u8; 3] {
+    let y = y as i32;
+    let u = (u as i32) - 128;
+    let v = (v as i32) - 128;
+
+    let r = (y + ((359 * v) >> 8)).clamp(0, 255) as u8;
+    let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as u8;
+    let b = (y + ((454 * u) >> 8)).clamp(0, 255) as u8;
+
+    apply_adjustments(r, g, b, adj)
+}
+
+#[inline]
+fn yuv_to_rgba_adj(y: u8, u: u8, v: u8, adj: &ColorAdjustments) -> [u8; 4] {
+    let [r, g, b] = yuv_to_rgb_adj(y, u, v, adj);
+    [r, g, b, 255]
+}
+
+/// Decodes `packet` into an **RGBA8** buffer with color adjustments applied.
+pub fn decode_packet_to_bgra_resized_adj(
+    packet: &FramePacket,
+    max_width: u32,
+    adj: &ColorAdjustments,
 ) -> CoreResult<(u32, u32, Vec<u8>)> {
     let src_w = packet.width;
     let src_h = packet.height;
@@ -464,11 +486,12 @@ pub fn decode_packet_to_bgra_resized(
             img
         };
         let (w, h) = (resized.width(), resized.height());
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for px in resized.pixels() {
-            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            let [r, g, b] = apply_adjustments(px[0], px[1], px[2], adj);
+            rgba.extend_from_slice(&[r, g, b, 255]);
         }
-        return Ok((w, h, bgra));
+        return Ok((w, h, rgba));
     }
 
     let (dst_w, dst_h) = if max_width > 0 && src_w > max_width {
@@ -505,7 +528,7 @@ pub fn decode_packet_to_bgra_resized(
                     let y = packet.data.get(y_idx).copied().unwrap_or(0);
                     let u = packet.data.get(uv_idx).copied().unwrap_or(128);
                     let v = packet.data.get(uv_idx + 1).copied().unwrap_or(128);
-                    yuv_to_bgra(y, u, v)
+                    yuv_to_rgba_adj(y, u, v, adj)
                 }
                 PixelFormat::Yuy2 => {
                     let stride = if packet.stride_y > 0 {
@@ -518,25 +541,23 @@ pub fn decode_packet_to_bgra_resized(
                     let y = packet.data.get(y_off).copied().unwrap_or(0);
                     let u = packet.data.get(base + 1).copied().unwrap_or(128);
                     let v = packet.data.get(base + 3).copied().unwrap_or(128);
-                    yuv_to_bgra(y, u, v)
+                    yuv_to_rgba_adj(y, u, v, adj)
                 }
                 PixelFormat::Rgba8 => {
                     let base = sy * packet.stride_y + sx * 4;
-                    [
-                        packet.data.get(base + 2).copied().unwrap_or(0),
-                        packet.data.get(base + 1).copied().unwrap_or(0),
-                        packet.data.get(base).copied().unwrap_or(0),
-                        packet.data.get(base + 3).copied().unwrap_or(255),
-                    ]
+                    let r = packet.data.get(base).copied().unwrap_or(0);
+                    let g = packet.data.get(base + 1).copied().unwrap_or(0);
+                    let b = packet.data.get(base + 2).copied().unwrap_or(0);
+                    let [r, g, b] = apply_adjustments(r, g, b, adj);
+                    [r, g, b, 255]
                 }
                 PixelFormat::Bgra8 => {
                     let base = sy * packet.stride_y + sx * 4;
-                    [
-                        packet.data.get(base).copied().unwrap_or(0),
-                        packet.data.get(base + 1).copied().unwrap_or(0),
-                        packet.data.get(base + 2).copied().unwrap_or(0),
-                        packet.data.get(base + 3).copied().unwrap_or(255),
-                    ]
+                    let b = packet.data.get(base).copied().unwrap_or(0);
+                    let g = packet.data.get(base + 1).copied().unwrap_or(0);
+                    let r = packet.data.get(base + 2).copied().unwrap_or(0);
+                    let [r, g, b] = apply_adjustments(r, g, b, adj);
+                    [r, g, b, 255]
                 }
                 PixelFormat::Mjpeg => [0, 0, 0, 255],
             };
