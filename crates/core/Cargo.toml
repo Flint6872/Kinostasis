@@ -6,8 +6,10 @@ license.workspace = true
 
 [features]
 default = []
+jpeg = ["dep:image"]
 sqlite-store = []
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+image = { workspace = true, optional = true }

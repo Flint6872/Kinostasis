@@ -3,6 +3,7 @@ pub mod mock;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub use windows::{CameraDeviceInfo, NegotiatedFormat, WindowsCamera, list_cameras};
 
 #[cfg(target_os = "android")]
 pub mod android;

@@ -13,3 +13,7 @@ kinostasis-core = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { workspace = true }
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true }

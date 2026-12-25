@@ -6,6 +6,14 @@ pub mod path;
 pub mod runner;
 pub mod store;
 
+#[cfg(feature = "jpeg")]
+pub mod media;
+pub use media::{
+    DEFAULT_JPEG_QUALITY, DEFAULT_THUMB_JPEG_QUALITY, DEFAULT_THUMB_WIDTH, EncodePermitGuard,
+    EncodePermits, decode_packet_to_bgra_resized, decode_packet_to_rgb8, encode_packet_to_jpeg,
+    generate_thumbnail_jpeg, sample_packet_grid, save_frame_assets, write_bytes_atomic,
+};
+
 pub use budget::MemoryBudget;
 pub use error::{CoreError, CoreResult};
 pub use frame::{FramePacket, LatestFrameMailbox, PixelFormat};
@@ -14,6 +22,7 @@ pub use model::{
 };
 pub use path::{frame_rel_path, thumb_rel_path, validate_relative_path};
 pub use runner::{BackgroundRunner, InlineRunner};
+
 #[cfg(feature = "sqlite-store")]
 pub use store::SqliteProjectStore;
 pub use store::{JsonProjectStore, PROJECT_FILENAME, ProjectStore};
@@ -100,5 +109,43 @@ mod tests {
         }));
 
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "jpeg")]
+    fn saves_frame_and_thumbnail_jpegs_atomically() -> CoreResult<()> {
+        let dir = unique_temp_dir("jpeg_assets")?;
+        let w = 640u32;
+        let h = 360u32;
+        let stride_y = (w as usize) * 4;
+        let packet = FramePacket {
+            width: w,
+            height: h,
+            stride_y,
+            stride_uv: 0,
+            rotation_deg: RotationDeg::D0,
+            format: PixelFormat::Rgba8,
+            data: Arc::from(vec![128u8; stride_y * h as usize]),
+        };
+
+        let img_rel = frame_rel_path("take_001", 1)?;
+        let thumb_rel = thumb_rel_path("take_001", 1)?;
+        save_frame_assets(&dir, &packet, &img_rel, &thumb_rel)?;
+
+        let frame_bytes = fs::read(dir.join(&img_rel)).map_err(|source| CoreError::Io {
+            path: dir.join(&img_rel),
+            source,
+        })?;
+        let thumb_bytes = fs::read(dir.join(&thumb_rel)).map_err(|source| CoreError::Io {
+            path: dir.join(&thumb_rel),
+            source,
+        })?;
+        // JPEG SOI marker check (0xFF 0xD8)
+        assert!(frame_bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(thumb_bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(thumb_bytes.len() < frame_bytes.len() || w <= DEFAULT_THUMB_WIDTH);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

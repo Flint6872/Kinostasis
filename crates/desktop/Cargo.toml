@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-kinostasis-core = { workspace = true }
+kinostasis-core = { workspace = true, features = ["jpeg"] }
 kinostasis-camera = { workspace = true, features = ["mock"] }
 kinostasis-ui = { workspace = true }
 
 gpui = { workspace = true }
 gpui_platform.workspace = true
+
+image = { workspace = true }

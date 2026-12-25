@@ -1,69 +1,56 @@
 #[cfg(target_os = "windows")]
 mod app {
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
 
     use gpui::{
         App, AppContext, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
-        KeyDownEvent, ParentElement, QuitMode, Render, SharedString, StatefulInteractiveElement,
-        Styled, TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, rgba, size,
+        KeyDownEvent, ObjectFit, ParentElement, QuitMode, Render, RenderImage, SharedString,
+        StatefulInteractiveElement, Styled, StyledImage, TaskExt, Window, WindowBounds,
+        WindowOptions, div, img, px, rgb, size,
     };
     use gpui_platform::application;
-    use kinostasis_camera::MockCamera;
+    use kinostasis_camera::{MockCamera, WindowsCamera, list_cameras};
     use kinostasis_core::{
-        FrameEntry, FramePacket, JsonProjectStore, LatestFrameMailbox, Project, ProjectStore,
-        frame_rel_path, thumb_rel_path,
+        EncodePermits, FrameEntry, FramePacket, JsonProjectStore, LatestFrameMailbox, MemoryBudget,
+        Project, ProjectStore, decode_packet_to_bgra_resized, frame_rel_path, save_frame_assets,
+        thumb_rel_path,
     };
 
-    const PREVIEW_W: u32 = 16;
-    const PREVIEW_H: u32 = 9;
+    const PREVIEW_MAX_W: u32 = 640;
     const FPS_OPTIONS: [u16; 3] = [8, 12, 24];
 
-    /// Compact RGBA thumbnail/preview buffer stored in memory for the mock shell.
-    #[derive(Clone)]
-    struct PreviewFrame {
-        width: u32,
-        height: u32,
-        rgb_cells: Arc<[[u8; 3]]>,
+    fn render_image_from_packet(pkt: &FramePacket, max_width: u32) -> Option<Arc<RenderImage>> {
+        let (w, h, bgra) = decode_packet_to_bgra_resized(pkt, max_width).ok()?;
+        let buf = image::RgbaImage::from_raw(w, h, bgra)?;
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
     }
 
-    impl PreviewFrame {
-        fn from_packet(pkt: &FramePacket) -> Self {
-            let mut cells = Vec::with_capacity((pkt.width * pkt.height) as usize);
-            for y in 0..pkt.height as usize {
-                for x in 0..pkt.width as usize {
-                    let offset = y * pkt.stride_y + x * 4;
-                    if offset + 2 < pkt.data.len() {
-                        cells.push([pkt.data[offset], pkt.data[offset + 1], pkt.data[offset + 2]]);
-                    } else {
-                        cells.push([0, 0, 0]);
-                    }
-                }
-            }
-            Self {
-                width: pkt.width,
-                height: pkt.height,
-                rgb_cells: Arc::from(cells),
-            }
-        }
+    fn load_image_from_disk(path: &PathBuf) -> Option<Arc<RenderImage>> {
+        let bytes = fs::read(path).ok()?;
+        let dyn_img = image::load_from_memory(&bytes).ok()?;
+        let bgra = dyn_img.to_rgba8();
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
     }
 
-    fn pack_rgba(rgb_val: [u8; 3], alpha: u8) -> u32 {
-        ((rgb_val[0] as u32) << 24)
-            | ((rgb_val[1] as u32) << 16)
-            | ((rgb_val[2] as u32) << 8)
-            | (alpha as u32)
+    enum CameraSource {
+        Live(WindowsCamera),
+        Mock(MockCamera),
     }
 
     struct KinostasisDesktop {
         focus_handle: FocusHandle,
         store: Arc<JsonProjectStore>,
+        encode_permits: Arc<EncodePermits>,
         project: Project,
         mailbox: Arc<LatestFrameMailbox>,
-        camera: MockCamera,
-        live_frame: Option<PreviewFrame>,
-        captured_previews: Vec<PreviewFrame>,
+        camera: CameraSource,
+        live_packet: Option<FramePacket>,
+        live_image: Option<Arc<RenderImage>>,
+        captured_images: Vec<Arc<RenderImage>>,
+        stale_live_image: Option<Arc<RenderImage>>,
         selected_index: Option<usize>,
         onion_opacity: f32,
         playing: bool,
@@ -74,34 +61,111 @@ mod app {
     impl KinostasisDesktop {
         fn new(cx: &mut Context<Self>) -> Self {
             let project_dir = PathBuf::from("kinostasis_project");
-            let store = Arc::new(JsonProjectStore::new(project_dir));
+            let store = Arc::new(JsonProjectStore::new(&project_dir));
             let project = store
                 .load()
                 .unwrap_or_else(|_| Project::new("Untitled Stop-Motion"));
 
             let mailbox = Arc::new(LatestFrameMailbox::new());
-            let mut camera = MockCamera::new(PREVIEW_W, PREVIEW_H, Arc::clone(&mailbox));
-            let _ = camera.push_next_frame();
-            let live_frame = mailbox
-                .take_latest()
-                .ok()
-                .flatten()
-                .map(|p| PreviewFrame::from_packet(&p));
+            let (mut camera, status_msg): (CameraSource, SharedString) = match list_cameras() {
+                Ok(devices) if !devices.is_empty() => {
+                    let name = devices[0].name.clone();
+                    match WindowsCamera::start(devices[0].index, Arc::clone(&mailbox)) {
+                        Ok(win_cam) => {
+                            let fmt = win_cam.format();
+                            let msg = format!(
+                                "Live: {name} ({:?} {}x{})",
+                                fmt.format, fmt.width, fmt.height
+                            )
+                            .into();
+                            (CameraSource::Live(win_cam), msg)
+                        }
+                        Err(err) => (
+                            CameraSource::Mock(MockCamera::new(640, 360, Arc::clone(&mailbox))),
+                            format!("Camera failed ({err}); using MockCamera").into(),
+                        ),
+                    }
+                }
+                _ => (
+                    CameraSource::Mock(MockCamera::new(640, 360, Arc::clone(&mailbox))),
+                    "No webcam found; using MockCamera".into(),
+                ),
+            };
 
-            Self {
+            if let CameraSource::Mock(mock) = &mut camera {
+                let _ = mock.push_next_frame();
+            }
+            let live_packet = mailbox.take_latest().ok().flatten();
+            let live_image = live_packet
+                .as_ref()
+                .and_then(|pkt| render_image_from_packet(pkt, PREVIEW_MAX_W));
+
+            // Reload existing captured frame thumbnails from disk on startup
+            let mut captured_images = Vec::new();
+            if let Some(take) = project.active_take() {
+                for entry in &take.frames {
+                    let thumb_path = project_dir.join(&entry.thumb_path);
+                    if let Some(img) = load_image_from_disk(&thumb_path) {
+                        captured_images.push(img);
+                    }
+                }
+            }
+
+            let encode_permits = Arc::new(EncodePermits::new(
+                MemoryBudget::baseline_8gb().max_background_encode_jobs,
+            ));
+
+            let mut app = Self {
                 focus_handle: cx.focus_handle(),
                 store,
+                encode_permits,
                 project,
                 mailbox,
                 camera,
-                live_frame,
-                captured_previews: Vec::new(),
+                live_packet,
+                live_image,
+                captured_images,
+                stale_live_image: None,
                 selected_index: None,
                 onion_opacity: 0.4,
                 playing: false,
                 playhead: 0,
-                status: "Ready (Space/Enter to capture)".into(),
+                status: status_msg,
+            };
+
+            if matches!(app.camera, CameraSource::Live(_)) {
+                app.start_live_poll(cx);
             }
+            app
+        }
+
+        fn start_live_poll(&mut self, cx: &mut Context<Self>) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if !matches!(app.camera, CameraSource::Live(_)) {
+                                return false;
+                            }
+                            if let Ok(Some(pkt)) = app.mailbox.take_latest() {
+                                let next = render_image_from_packet(&pkt, PREVIEW_MAX_W);
+                                app.stale_live_image = app.live_image.take();
+                                app.live_image = next;
+                                app.live_packet = Some(pkt);
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
 
         fn save_project_async(&mut self, cx: &mut Context<Self>) {
@@ -113,44 +177,57 @@ mod app {
         }
 
         fn capture_frame(&mut self, cx: &mut Context<Self>) {
-            let Some(frame) = self.live_frame.clone() else {
+            let Some(frame_img) = self.live_image.clone() else {
                 self.status = "No live frame available".into();
                 cx.notify();
                 return;
             };
 
-            let added = (|| -> kinostasis_core::CoreResult<usize> {
+            let added = (|| -> kinostasis_core::CoreResult<(usize, String, String)> {
                 let take = self
                     .project
                     .active_take_mut()
                     .ok_or(kinostasis_core::CoreError::NotImplemented("no active take"))?;
                 let num = take.next_frame_number();
-                let id = num as u64;
-                let entry = FrameEntry::new(
-                    id,
-                    frame_rel_path(&take.slug, num)?,
-                    thumb_rel_path(&take.slug, num)?,
-                );
+                let img_rel = frame_rel_path(&take.slug, num)?;
+                let thumb_rel = thumb_rel_path(&take.slug, num)?;
+                let entry = FrameEntry::new(num as u64, img_rel.clone(), thumb_rel.clone());
                 take.frames.push(entry);
-                Ok(num as usize)
+                Ok((num as usize, img_rel, thumb_rel))
             })();
 
             match added {
-                Ok(num) => {
-                    self.captured_previews.push(frame);
-                    self.selected_index = Some(self.captured_previews.len() - 1);
+                Ok((num, img_rel, thumb_rel)) => {
+                    self.captured_images.push(frame_img);
+                    self.selected_index = Some(self.captured_images.len() - 1);
                     self.status = format!("Captured frame {num:06}").into();
-                    self.save_project_async(cx);
+
+                    if let Some(packet) = self.live_packet.clone() {
+                        let store = Arc::clone(&self.store);
+                        let permits = Arc::clone(&self.encode_permits);
+                        let snapshot = self.project.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _permit = permits.acquire()?;
+                                save_frame_assets(store.root_dir(), &packet, &img_rel, &thumb_rel)?;
+                                store.save(&snapshot)
+                            })
+                            .detach();
+                    } else {
+                        self.save_project_async(cx);
+                    }
                 }
                 Err(err) => {
                     self.status = format!("Capture error: {err}").into();
                 }
             }
 
-            // Advance the mock camera for the next live frame.
-            let _ = self.camera.push_next_frame();
-            if let Ok(Some(pkt)) = self.mailbox.take_latest() {
-                self.live_frame = Some(PreviewFrame::from_packet(&pkt));
+            if let CameraSource::Mock(mock) = &mut self.camera {
+                let _ = mock.push_next_frame();
+                if let Ok(Some(pkt)) = self.mailbox.take_latest() {
+                    self.live_image = render_image_from_packet(&pkt, PREVIEW_MAX_W);
+                    self.live_packet = Some(pkt);
+                }
             }
             cx.notify();
         }
@@ -192,7 +269,7 @@ mod app {
 
         fn toggle_playback(&mut self, cx: &mut Context<Self>) {
             self.playing = !self.playing;
-            if self.playing && !self.captured_previews.is_empty() {
+            if self.playing && !self.captured_images.is_empty() {
                 self.playhead = 0;
                 self.schedule_playback_tick(cx);
                 self.status = "Playing".into();
@@ -208,11 +285,11 @@ mod app {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |app, cx| {
-                    if !app.playing || app.captured_previews.is_empty() {
+                    if !app.playing || app.captured_images.is_empty() {
                         app.playing = false;
                         return;
                     }
-                    app.playhead = (app.playhead + 1) % app.captured_previews.len();
+                    app.playhead = (app.playhead + 1) % app.captured_images.len();
                     app.schedule_playback_tick(cx);
                     cx.notify();
                 });
@@ -220,34 +297,16 @@ mod app {
             .detach();
         }
 
-        fn previous_active_preview(&self) -> Option<&PreviewFrame> {
+        fn previous_active_image(&self) -> Option<&Arc<RenderImage>> {
             let take = self.project.active_take()?;
             for (idx, entry) in take.frames.iter().enumerate().rev() {
                 if !entry.deleted
-                    && let Some(preview) = self.captured_previews.get(idx)
+                    && let Some(img) = self.captured_images.get(idx)
                 {
-                    return Some(preview);
+                    return Some(img);
                 }
             }
             None
-        }
-
-        fn render_frame_grid(frame: &PreviewFrame, alpha: u8, cell_px: f32) -> impl IntoElement {
-            let mut rows = Vec::with_capacity(frame.height as usize);
-            for y in 0..frame.height as usize {
-                let mut cols = Vec::with_capacity(frame.width as usize);
-                for x in 0..frame.width as usize {
-                    let c = frame.rgb_cells[y * frame.width as usize + x];
-                    cols.push(
-                        div()
-                            .w(px(cell_px))
-                            .h(px(cell_px))
-                            .bg(rgba(pack_rgba(c, alpha))),
-                    );
-                }
-                rows.push(div().flex().children(cols));
-            }
-            div().flex().flex_col().children(rows)
         }
 
         fn handle_key_down(
@@ -271,21 +330,23 @@ mod app {
     }
 
     impl Render for KinostasisDesktop {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let cell_px = 24.0;
-            let base_frame = if self.playing {
-                self.captured_previews
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if let Some(old) = self.stale_live_image.take() {
+                let _ = window.drop_image(old);
+            }
+
+            let base_image = if self.playing {
+                self.captured_images
                     .get(self.playhead)
-                    .or(self.live_frame.as_ref())
+                    .or(self.live_image.as_ref())
             } else {
-                self.live_frame.as_ref()
+                self.live_image.as_ref()
             };
-            let onion_frame = if !self.playing && self.onion_opacity > 0.0 {
-                self.previous_active_preview()
+            let onion_image = if !self.playing && self.onion_opacity > 0.0 {
+                self.previous_active_image()
             } else {
                 None
             };
-            let onion_alpha = (self.onion_opacity * 255.0).round() as u8;
 
             let mut thumbs = Vec::new();
             if let Some(take) = self.project.active_take() {
@@ -298,10 +359,13 @@ mod app {
                     } else {
                         0x3a3a3a
                     };
-                    let preview_thumb = self
-                        .captured_previews
-                        .get(idx)
-                        .map(|f| Self::render_frame_grid(f, 0xFF, 4.0));
+
+                    let thumb_img = self.captured_images.get(idx).map(|src| {
+                        img(Arc::clone(src))
+                            .w(px(64.0))
+                            .h(px(36.0))
+                            .object_fit(ObjectFit::Contain)
+                    });
 
                     thumbs.push(
                         div()
@@ -319,7 +383,7 @@ mod app {
                                 this.selected_index = Some(idx);
                                 cx.notify();
                             }))
-                            .children(preview_thumb)
+                            .children(thumb_img)
                             .child(div().text_xs().child(format!("{}", idx + 1))),
                     );
                 }
@@ -336,7 +400,6 @@ mod app {
                 .gap_3()
                 .bg(rgb(0x1e1e1e))
                 .text_color(rgb(0xf0f0f0))
-                // Top bar
                 .child(
                     div()
                         .flex()
@@ -350,34 +413,32 @@ mod app {
                                 .child(self.status.clone()),
                         ),
                 )
-                // Viewfinder with onion-skin overlay
                 .child(
                     div()
                         .flex_1()
+                        .relative()
                         .flex()
                         .justify_center()
                         .items_center()
                         .bg(rgb(0x121212))
                         .border_1()
                         .border_color(rgb(0x333333))
-                        .child(
-                            div()
-                                .relative()
-                                .w(px(PREVIEW_W as f32 * cell_px))
-                                .h(px(PREVIEW_H as f32 * cell_px))
-                                .children(
-                                    base_frame.map(|f| Self::render_frame_grid(f, 0xFF, cell_px)),
-                                )
-                                .children(onion_frame.map(|f| {
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .child(Self::render_frame_grid(f, onion_alpha, cell_px))
-                                })),
-                        ),
+                        .overflow_hidden()
+                        .children(base_image.map(|src| {
+                            img(Arc::clone(src))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                        }))
+                        .children(onion_image.map(|src| {
+                            img(Arc::clone(src))
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .opacity(self.onion_opacity)
+                        })),
                 )
-                // Controls
                 .child(
                     div()
                         .flex()
@@ -465,10 +526,9 @@ mod app {
                                 .child("Export"),
                         ),
                 )
-                // Horizontal thumbnail strip
                 .child(
                     div()
-                        .id("thumbnail-strip")
+                        .id("thumb-strip")
                         .h(px(72.0))
                         .flex()
                         .items_center()
@@ -487,7 +547,7 @@ mod app {
         application()
             .with_quit_mode(QuitMode::LastWindowClosed)
             .run(|cx: &mut App| {
-                let bounds = Bounds::centered(None, size(px(900.0), px(640.0)), cx);
+                let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
                 cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
